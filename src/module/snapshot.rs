@@ -42,26 +42,62 @@ mod tests {
     }
 
     #[test]
-    fn image_segments_round_trip() {
-        use crate::module::notion::{PostImage, PostSegment};
+    fn post_segments_round_trip() {
+        use crate::module::notion::{
+            PostImage, PostSegment, PostTable, PostText, TextKind, TextSpan,
+        };
         use std::collections::HashMap;
 
+        let emphasis = TextSpan {
+            text: "Oracle".into(),
+            bold: true,
+            href: Some("https://example.com".into()),
+            ..TextSpan::default()
+        };
         let snapshot = Snapshot {
             saved_at: 1,
             posts: HashMap::from([(
                 "aa".to_string(),
-                vec![PostSegment::Image(PostImage {
-                    src: "https://example.com/a.png".into(),
-                    alt: "a.png".into(),
-                    width: Some(10),
-                    height: Some(5),
-                })],
+                vec![
+                    PostSegment::Text("paragraph".into()),
+                    PostSegment::RichText(PostText {
+                        kind: TextKind::Heading(2),
+                        spans: vec![emphasis.clone()],
+                        depth: 0,
+                    }),
+                    PostSegment::Table(PostTable {
+                        rows: vec![vec![vec![emphasis], vec![]]],
+                        column_header: true,
+                        row_header: false,
+                    }),
+                    PostSegment::Divider,
+                    PostSegment::Code("    SELECT 1;".into()),
+                    PostSegment::Image(PostImage {
+                        src: "https://example.com/a.png".into(),
+                        alt: "a.png".into(),
+                        width: Some(10),
+                        height: Some(5),
+                    }),
+                ],
             )]),
             ..Snapshot::default()
         };
         let json = snapshot.to_json_compact().unwrap();
-        assert!(json.contains("Image"));
         assert_eq!(Snapshot::parse(&json).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn reads_existing_plain_text_cache() {
+        let snapshot =
+            Snapshot::parse(r#"{"posts":{"aa":[{"Text":"cached body"},{"Code":"  SELECT 1;"}]}}"#)
+                .unwrap();
+        assert_eq!(
+            snapshot.posts["aa"],
+            vec![
+                super::PostSegment::Text("cached body".into()),
+                super::PostSegment::Code("  SELECT 1;".into()),
+            ]
+        );
     }
 
     #[test]

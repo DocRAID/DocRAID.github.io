@@ -30,6 +30,12 @@ trunk build --release
 
 Post titles may end with ` - YYYY.MM.DD` (dots, dashes, or slashes). That date is used for “recent posts” sorting and the list label.
 
+Notion body formatting is preserved: headings, bold/italic/underlined/struck text, inline code, links, nested lists, quotes, callouts, dividers, and tables. Tables retain Notion's column order and wrap cell contents; narrow screens show labeled rows instead of squeezing columns. Code blocks keep indentation and copying, and images remain DOM overlays.
+
+The browser renders Notion blocks and annotations, not arbitrary HTML. Existing plain-text caches stay readable and gain formatting after a successful live refresh; no cache clearing is required.
+
+The DOM grid uses fixed 10×20 CSS-pixel cells (wide glyphs span two cells), matching Ratzilla's viewport sizing. Bold/italic styling must not change cell widths. Wide-cell classes are recalculated after text updates so scrolling and resizing cannot retain stale widths.
+
 ## Keyboard
 
 | Key | Action |

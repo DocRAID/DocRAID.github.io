@@ -1,3 +1,4 @@
+use super::document::{self, DocumentLine};
 use super::overlay::{self, ImageSlot};
 use super::FrameCtx;
 use crate::content::{self, CatalogStatus};
@@ -6,13 +7,13 @@ use crate::module::scraper::{same_page_id, tag_slug};
 use crate::mouse::{list_row_y, CellSpan};
 use crate::router::Router;
 use crate::theme;
-use crate::width::{display_width, truncate_display, wrapped_rows};
+use crate::width::{display_width, truncate_display};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, HighlightSpacing, List, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::Frame;
 
@@ -284,37 +285,43 @@ fn render_segments(
         width: inner.width.saturating_sub(1),
         ..inner
     };
-    let text_width = body_area.width;
-    let content_height = content_height(segments, text_width);
+    let prepared: Vec<_> = segments
+        .iter()
+        .map(|segment| prepare_segment(segment, body_area.width))
+        .collect();
+    let content_height = prepared
+        .iter()
+        .enumerate()
+        .fold(0_u16, |height, (index, segment)| {
+            height
+                .saturating_add(u16::from(index > 0))
+                .saturating_add(segment.height)
+        });
     let viewport = inner.height;
     ctx.report_scroll(content_height, viewport);
     let offset = ctx.scroll.min(content_height.saturating_sub(viewport));
 
     let mut cursor = 0_u16;
-    for (index, segment) in segments.iter().enumerate() {
+    for (index, (segment, prepared)) in segments.iter().zip(&prepared).enumerate() {
         if index > 0 {
             cursor = cursor.saturating_add(1);
         }
         let content_y = cursor;
-        let height = segment_height(segment, text_width);
+        let height = prepared.height;
         cursor = cursor.saturating_add(height);
         let Some(dest) = visible_rect(body_area, content_y, height, offset, viewport) else {
             continue;
         };
         let skip = offset.saturating_sub(content_y);
         match segment {
-            PostSegment::Text(text) => {
-                frame.render_widget(
-                    Paragraph::new(text.as_str())
-                        .wrap(Wrap { trim: false })
-                        .scroll((skip, 0))
-                        .fg(theme::FG)
-                        .bg(theme::BG),
-                    dest,
-                );
+            PostSegment::Text(_)
+            | PostSegment::RichText(_)
+            | PostSegment::Table(_)
+            | PostSegment::Divider => {
+                render_document_lines(ctx, frame, dest, &prepared.lines, skip);
             }
             PostSegment::Code(code) => {
-                render_code_block(ctx, frame, dest, code, skip);
+                render_code_block(ctx, frame, dest, code, skip, &prepared.lines);
             }
             PostSegment::Image(image) => {
                 render_image_block(frame, dest, image, content_y, offset, body_area);
@@ -333,15 +340,61 @@ fn render_segments(
     }
 }
 
-fn content_height(segments: &[PostSegment], width: u16) -> u16 {
-    let mut height = 0_u16;
-    for (index, segment) in segments.iter().enumerate() {
-        if index > 0 {
-            height = height.saturating_add(1);
+struct PreparedSegment<'a> {
+    lines: Vec<DocumentLine<'a>>,
+    height: u16,
+}
+
+fn prepare_segment(segment: &PostSegment, width: u16) -> PreparedSegment<'_> {
+    let lines = match segment {
+        PostSegment::Text(text) => {
+            document::plain(text, width, Style::new().fg(theme::FG).bg(theme::BG))
         }
-        height = height.saturating_add(segment_height(segment, width));
+        PostSegment::RichText(text) => document::rich(text, width),
+        PostSegment::Table(table) => document::table(table, width),
+        PostSegment::Divider => document::divider(width),
+        PostSegment::Code(code) => document::code(code, width),
+        PostSegment::Image(image) => {
+            return PreparedSegment {
+                lines: Vec::new(),
+                height: image_inner_rows(width, image).saturating_add(2),
+            }
+        }
+    };
+    let height = lines.len().min(usize::from(u16::MAX)) as u16;
+    PreparedSegment { lines, height }
+}
+
+fn render_document_lines(
+    ctx: &mut FrameCtx<'_>,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    lines: &[DocumentLine<'_>],
+    skip: u16,
+) {
+    for (row, line) in lines
+        .iter()
+        .skip(usize::from(skip))
+        .take(usize::from(area.height))
+        .enumerate()
+    {
+        let y = area.y.saturating_add(row as u16);
+        frame.render_widget(&line.line, Rect::new(area.x, y, area.width, 1));
+        for link in &line.links {
+            let width = link.width.min(area.width.saturating_sub(link.x));
+            if width > 0 {
+                ctx.hits.add(
+                    CellSpan::new(
+                        area.x.saturating_add(link.x),
+                        area.x.saturating_add(link.x + width),
+                        y,
+                        y.saturating_add(1),
+                    ),
+                    link.href,
+                );
+            }
+        }
     }
-    height
 }
 
 fn visible_rect(
@@ -366,14 +419,9 @@ fn visible_rect(
     })
 }
 
+#[cfg(test)]
 fn segment_height(segment: &PostSegment, width: u16) -> u16 {
-    match segment {
-        PostSegment::Text(text) => wrapped_rows(text, width.max(1)),
-        PostSegment::Code(code) => {
-            wrapped_rows(code, width.saturating_sub(2).max(1)).saturating_add(2)
-        }
-        PostSegment::Image(image) => image_inner_rows(width, image).saturating_add(2),
-    }
+    prepare_segment(segment, width).height
 }
 
 const IMAGE_MIN_ROWS: u16 = 3;
@@ -436,6 +484,7 @@ fn render_code_block(
     area: Rect,
     code: &str,
     skip: u16,
+    lines: &[DocumentLine<'_>],
 ) {
     let style = theme::code_block_style();
     let copy_label = if ctx.copied { COPIED_LABEL } else { COPY_LABEL };
@@ -450,28 +499,25 @@ fn render_code_block(
             .bg(style.bg.unwrap_or(theme::BG))
     };
 
-    let block = Block::bordered()
-        .border_type(BorderType::Plain)
-        .border_style(style)
-        .title("code")
-        .title(Line::from(Span::styled(copy_label, copy_style)).right_aligned())
-        .style(style);
-
+    render_document_lines(ctx, frame, area, lines, skip);
     if skip == 0 {
+        frame.render_widget(
+            Paragraph::new("code").style(style),
+            Rect::new(
+                area.x.saturating_add(1),
+                area.y,
+                area.width.saturating_sub(2).min(4),
+                1,
+            ),
+        );
         if let Some(span) = copy_hit_span(area) {
             ctx.hits.add_copy(span, code.to_string());
+            frame.render_widget(
+                Paragraph::new(copy_label).style(copy_style),
+                Rect::new(span.x0, span.y0, span.x1 - span.x0, 1),
+            );
         }
     }
-
-    let inner_skip = skip.saturating_sub(1);
-    frame.render_widget(
-        Paragraph::new(code)
-            .wrap(Wrap { trim: false })
-            .scroll((inner_skip, 0))
-            .style(style)
-            .block(block),
-        area,
-    );
 }
 
 fn copy_hit_span(area: Rect) -> Option<CellSpan> {
@@ -618,5 +664,155 @@ mod tests {
         assert_eq!(slots[0].y, 3);
         assert_eq!(slots[0].width, 28);
         overlay::begin_frame();
+    }
+    fn rich_test_span(text: &str) -> crate::module::notion::TextSpan {
+        crate::module::notion::TextSpan {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    fn render_test_segments(
+        segments: &[PostSegment],
+        width: u16,
+        height: u16,
+        scroll: u16,
+    ) -> (ratatui::buffer::Buffer, crate::mouse::HitMap, (u16, u16)) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let router = crate::router::Router::parse("/blog/DB/post");
+        let mouse = crate::mouse::MouseState::default();
+        let mut hits = crate::mouse::HitMap::default();
+        let mut nav_items = Vec::new();
+        let mut metrics = (0, 0);
+        terminal
+            .draw(|frame| {
+                let mut ctx = crate::ui::FrameCtx {
+                    router: &router,
+                    mouse: &mouse,
+                    hits: &mut hits,
+                    scroll,
+                    scroll_metrics: Some(&mut metrics),
+                    list_selected: None,
+                    nav_items: &mut nav_items,
+                    filter: "",
+                    filter_open: false,
+                    copied: false,
+                };
+                super::render_segments(&mut ctx, frame, Rect::new(0, 0, width, height), segments);
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), hits, metrics)
+    }
+
+    #[test]
+    fn scrolled_tables_draw_exact_prepared_rows_without_losing_cells() {
+        use crate::module::notion::PostTable;
+        let segment = PostSegment::Table(PostTable {
+            column_header: true,
+            row_header: false,
+            rows: vec![
+                vec![
+                    vec![rich_test_span("Oracle")],
+                    vec![rich_test_span("MySQL")],
+                ],
+                vec![
+                    vec![rich_test_span("한글긴내용모두보존")],
+                    vec![rich_test_span("all long cell contents survive scrolling")],
+                ],
+            ],
+        });
+        for width in [19, 45] {
+            let prepared = super::prepare_segment(&segment, width - 1);
+            for offset in 0..=prepared.height.saturating_sub(3) {
+                let (buffer, _, metrics) =
+                    render_test_segments(std::slice::from_ref(&segment), width, 3, offset);
+                assert_eq!(metrics, (prepared.height, 3));
+                let mut expected = ratatui::buffer::Buffer::empty(Rect::new(0, 0, width - 1, 3));
+                for (row, line) in prepared
+                    .lines
+                    .iter()
+                    .skip(usize::from(offset))
+                    .take(3)
+                    .enumerate()
+                {
+                    use ratatui::widgets::Widget;
+                    (&line.line).render(Rect::new(0, row as u16, width - 1, 1), &mut expected);
+                }
+                for y in 0..3 {
+                    for x in 0..width - 1 {
+                        assert_eq!(
+                            buffer[(x, y)].symbol(),
+                            expected[(x, y)].symbol(),
+                            "width={width} offset={offset} x={x} y={y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rich_links_register_only_visible_safe_wrapped_hit_regions() {
+        use crate::module::notion::{PostText, TextKind, TextSpan};
+        let linked = |text: &str, href: &str| TextSpan {
+            text: text.into(),
+            href: Some(href.into()),
+            ..Default::default()
+        };
+        let segment = PostSegment::RichText(PostText {
+            kind: TextKind::Paragraph,
+            depth: 0,
+            spans: vec![
+                rich_test_span("한글"),
+                linked("abcdefgh", "https://example.com"),
+                linked("unsafe", "javascript:alert(1)"),
+            ],
+        });
+        let (_, hits, _) = render_test_segments(std::slice::from_ref(&segment), 9, 4, 0);
+        assert_eq!(hits.href_at((45, 5)), Some("https://example.com"));
+        assert_eq!(hits.href_at((5, 25)), Some("https://example.com"));
+        assert_eq!(hits.href_at((5, 5)), None);
+        assert!(hits
+            .hrefs()
+            .iter()
+            .all(|href| *href == "https://example.com"));
+        let (_, scrolled, _) = render_test_segments(&[segment], 9, 1, 1);
+        assert_eq!(scrolled.href_at((5, 5)), Some("https://example.com"));
+        assert_eq!(scrolled.href_at((45, 5)), None);
+    }
+
+    #[test]
+    fn code_copy_keeps_original_text_and_scroll_does_not_repeat_header() {
+        let code = "한글code\nsecond";
+        let segment = PostSegment::Code(code.into());
+        let (_, hits, _) = render_test_segments(std::slice::from_ref(&segment), 15, 8, 0);
+        assert!(
+            matches!(hits.action_at((85, 5)), Some(crate::mouse::HitAction::Copy(text)) if text == code)
+        );
+        let (buffer, scrolled_hits, metrics) = render_test_segments(&[segment], 15, 2, 1);
+        assert_eq!(metrics, (4, 2));
+        assert_eq!(buffer[(0, 0)].symbol(), "│");
+        assert_eq!(buffer[(1, 0)].symbol(), "한");
+        assert_eq!(buffer[(1, 1)].symbol(), "s");
+        assert!(scrolled_hits.action_at((85, 5)).is_none());
+    }
+
+    #[test]
+    fn paragraphs_and_dividers_have_distinct_rows_and_spacing() {
+        let segments = [
+            PostSegment::Text("first".into()),
+            PostSegment::Divider,
+            PostSegment::RichText(crate::module::notion::PostText {
+                kind: crate::module::notion::TextKind::Heading(2),
+                depth: 0,
+                spans: vec![rich_test_span("second")],
+            }),
+        ];
+        let (buffer, _, metrics) = render_test_segments(&segments, 20, 7, 0);
+        assert_eq!(metrics, (5, 7));
+        for (y, expected) in [(0, "f"), (1, " "), (2, "─"), (3, " "), (4, "#")] {
+            assert_eq!(buffer[(0, y)].symbol(), expected);
+        }
     }
 }

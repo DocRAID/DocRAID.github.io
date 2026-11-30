@@ -62,16 +62,30 @@
         font-family: "Fira Code", "D2Coding", ui-monospace, "Cascadia Code", Menlo, Consolas,
           monospace;
         font-size: 16px !important;
-        font-weight: 400 !important;
-        font-synthesis: none;
+        font-synthesis: weight style;
         line-height: 20px;
         margin: 0px;
         vertical-align: top;
       }
       pre {
+        font-weight: 400;
         height: 20px;
         overflow: hidden;
         white-space: pre;
+      }
+      #grid pre span {
+        display: inline-block;
+        width: 10px !important;
+        height: 20px;
+        overflow: hidden;
+        box-sizing: border-box;
+        text-align: center;
+      }
+      #grid pre span.wide-cell {
+        width: 20px !important;
+      }
+      #grid pre span.wide-placeholder {
+        display: none !important;
       }
       #post-images {
         position: fixed;
@@ -104,26 +118,13 @@
           const grid = document.getElementById("grid");
           if (!grid) return;
           for (const pre of grid.querySelectorAll("pre")) {
-            let hideNext = false;
+            let placeholder = false;
             for (const span of pre.querySelectorAll("span")) {
-              const text = span.textContent || "";
-              if (hideNext) {
-                if (span.style.display !== "none") span.style.display = "none";
-                hideNext = false;
-                continue;
-              }
-              if (WIDE.test(text)) {
-                if (span.style.width !== "2ch") {
-                  span.style.display = "inline-block";
-                  span.style.width = "2ch";
-                  span.style.overflow = "hidden";
-                  span.style.boxSizing = "content-box";
-                  span.style.textAlign = "center";
-                }
-                hideNext = true;
-              } else if (span.style.display === "none") {
-                span.style.display = "";
-              }
+              const wide = !placeholder && WIDE.test(span.textContent || "");
+              // Ratzilla replaces inline styles when reusing cells; classes survive.
+              span.classList.toggle("wide-cell", wide);
+              span.classList.toggle("wide-placeholder", placeholder);
+              placeholder = wide;
             }
           }
         };
@@ -131,6 +132,7 @@
           new MutationObserver(fix).observe(document.body, {
             subtree: true,
             childList: true,
+            characterData: true,
           });
           fix();
         };
