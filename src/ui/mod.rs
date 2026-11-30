@@ -1,5 +1,6 @@
 mod about;
 mod blog;
+mod document;
 mod header;
 mod intro;
 mod not_found;

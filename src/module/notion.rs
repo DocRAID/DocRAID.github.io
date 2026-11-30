@@ -4,9 +4,15 @@ use super::config::dashed_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::fmt::Write;
 
 const H2_TYPES: &[&str] = &["header", "sub_header"];
 pub const CONTAINER_TYPES: &[&str] = &[
+    "text",
+    "quote",
+    "callout",
+    "sub_sub_header",
+    "table",
     "toggle",
     "column_list",
     "column",
@@ -37,6 +43,46 @@ pub enum PostSegment {
     Text(String),
     Code(String),
     Image(PostImage),
+    RichText(PostText),
+    Table(PostTable),
+    Divider,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub href: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextKind {
+    Paragraph,
+    Heading(u8),
+    Quote,
+    Callout,
+    Bullet,
+    Numbered(u32),
+    Todo(bool),
+    Toggle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostText {
+    pub kind: TextKind,
+    pub spans: Vec<TextSpan>,
+    pub depth: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostTable {
+    pub rows: Vec<Vec<Vec<TextSpan>>>,
+    pub column_header: bool,
+    pub row_header: bool,
 }
 
 /// A Notion image (or image file) to overlay on the post body.
@@ -96,19 +142,54 @@ pub fn extract_segments(root: &Value, page_id: &str) -> Vec<PostSegment> {
         blocks,
         &page_child_ids(blocks, page_id),
         page_id,
+        0,
         &mut segments,
     );
-    merge_text_segments(segments)
+    segments
 }
 
 pub fn segments_plain_text(segments: &[PostSegment]) -> String {
     let mut out = String::new();
-    for segment in segments {
-        if !out.is_empty() {
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
             out.push('\n');
         }
         match segment {
             PostSegment::Text(text) | PostSegment::Code(text) => out.push_str(text),
+            PostSegment::RichText(text) => {
+                for _ in 0..text.depth {
+                    out.push_str("  ");
+                }
+                match text.kind {
+                    TextKind::Bullet => out.push_str("• "),
+                    TextKind::Numbered(number) => {
+                        let _ = write!(out, "{number}. ");
+                    }
+                    TextKind::Todo(true) => out.push_str("[x] "),
+                    TextKind::Todo(false) => out.push_str("[ ] "),
+                    TextKind::Toggle => out.push_str("▾ "),
+                    _ => {}
+                }
+                for span in &text.spans {
+                    out.push_str(&span.text);
+                }
+            }
+            PostSegment::Table(table) => {
+                for (row_index, row) in table.rows.iter().enumerate() {
+                    if row_index > 0 {
+                        out.push('\n');
+                    }
+                    for (column_index, cell) in row.iter().enumerate() {
+                        if column_index > 0 {
+                            out.push('\t');
+                        }
+                        for span in cell {
+                            out.push_str(&span.text);
+                        }
+                    }
+                }
+            }
+            PostSegment::Divider => out.push_str("────────"),
             PostSegment::Image(image) => {
                 if image.alt.is_empty() {
                     out.push_str("[image]");
@@ -134,10 +215,11 @@ pub fn missing_content_ids(blocks: &Map<String, Value>, root_id: &str) -> Vec<St
     let mut seen = HashSet::new();
     let mut stack = page_child_ids(&root, root_id);
     while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
+        let key = resolve_block_key(&root, &id);
+        if !seen.insert(key.clone()) {
             continue;
         }
-        match blocks.get(&id) {
+        match blocks.get(&key) {
             None => missing.push(id),
             Some(Value::Null) => {}
             Some(block) => {
@@ -223,10 +305,17 @@ fn collect_pages(
     }
 }
 
-fn collect_segments(blocks: &Value, ids: &[String], root_id: &str, out: &mut Vec<PostSegment>) {
+fn collect_segments(
+    blocks: &Value,
+    ids: &[String],
+    root_id: &str,
+    depth: u16,
+    out: &mut Vec<PostSegment>,
+) {
     let mut numbered = 0_u32;
     for id in ids {
-        let value = block_value(&blocks[id]);
+        let key = resolve_block_key(blocks, id);
+        let value = block_value(&blocks[&key]);
         let Some(kind) = value["type"].as_str() else {
             continue;
         };
@@ -238,15 +327,27 @@ fn collect_segments(blocks: &Value, ids: &[String], root_id: &str, out: &mut Vec
         } else {
             numbered = 0;
         }
+        if kind == "table" {
+            out.push(PostSegment::Table(extract_table(blocks, value)));
+            continue;
+        }
         if kind == "code" {
             out.push(PostSegment::Code(block_source_text(value)));
+        } else if kind == "divider" {
+            out.push(PostSegment::Divider);
         } else if let Some(image) = extract_image(kind, id, value) {
             out.push(PostSegment::Image(image));
-        } else if let Some(text) = block_display_text(kind, value, numbered) {
-            out.push(PostSegment::Text(text));
+        } else if let Some(text) = block_text_segment(kind, value, numbered, depth) {
+            out.push(text);
         }
-        if kind == "toggle" || CONTAINER_TYPES.contains(&kind) || H2_TYPES.contains(&kind) {
-            collect_segments(blocks, &child_content_ids(value), root_id, out);
+        if CONTAINER_TYPES.contains(&kind) || H2_TYPES.contains(&kind) {
+            let child_depth = if matches!(kind, "column_list" | "column" | "transclusion_container")
+            {
+                depth
+            } else {
+                depth.saturating_add(1)
+            };
+            collect_segments(blocks, &child_content_ids(value), root_id, child_depth, out);
         }
     }
 }
@@ -255,46 +356,134 @@ fn block_source_text(value: &Value) -> String {
     block_raw_text(&value["properties"]["title"])
 }
 
-fn block_display_text(kind: &str, value: &Value, numbered: u32) -> Option<String> {
-    let text = block_raw_text(&value["properties"]["title"]);
-    match kind {
-        "text" | "quote" | "callout" | "header" | "sub_header" | "sub_sub_header"
-        | "bulleted_list" | "toggle" => Some(text),
-        "numbered_list" => {
-            if numbered == 0 {
-                Some(text)
-            } else {
-                Some(format!("{numbered}. {text}"))
+fn block_text_segment(kind: &str, value: &Value, numbered: u32, depth: u16) -> Option<PostSegment> {
+    let text_kind = match kind {
+        "text" | "bookmark" | "link_preview" | "embed" => TextKind::Paragraph,
+        "header" => TextKind::Heading(1),
+        "sub_header" => TextKind::Heading(2),
+        "sub_sub_header" => TextKind::Heading(3),
+        "quote" => TextKind::Quote,
+        "callout" => TextKind::Callout,
+        "bulleted_list" => TextKind::Bullet,
+        "numbered_list" => TextKind::Numbered(numbered),
+        "to_do" => TextKind::Todo(is_checked(value)),
+        "toggle" => TextKind::Toggle,
+        _ => return None,
+    };
+    let title = &value["properties"]["title"];
+    if kind == "text"
+        && depth == 0
+        && title.as_array().into_iter().flatten().all(|part| {
+            part.get(1)
+                .and_then(Value::as_array)
+                .map_or(true, Vec::is_empty)
+        })
+    {
+        return Some(PostSegment::Text(block_raw_text(title)));
+    }
+    let mut spans = text_spans(title);
+    if matches!(kind, "bookmark" | "link_preview" | "embed") {
+        let link = first_link(value);
+        if spans.is_empty() {
+            spans.push(TextSpan {
+                text: if link.is_empty() {
+                    format!("[{kind}]")
+                } else {
+                    link.clone()
+                },
+                href: (!link.is_empty()).then_some(link),
+                ..TextSpan::default()
+            });
+        } else if !link.is_empty() {
+            spans.push(TextSpan {
+                text: format!(" ({link})"),
+                href: Some(link),
+                ..TextSpan::default()
+            });
+        }
+    }
+    if depth == 0
+        && text_kind == TextKind::Paragraph
+        && spans.iter().all(|span| {
+            !span.bold
+                && !span.italic
+                && !span.underline
+                && !span.strike
+                && !span.code
+                && span.href.is_none()
+        })
+    {
+        Some(PostSegment::Text(
+            spans.into_iter().map(|span| span.text).collect(),
+        ))
+    } else {
+        Some(PostSegment::RichText(PostText {
+            kind: text_kind,
+            spans,
+            depth,
+        }))
+    }
+}
+
+fn text_spans(title: &Value) -> Vec<TextSpan> {
+    let Some(parts) = title.as_array() else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|part| {
+            let mut span = TextSpan {
+                text: part.get(0)?.as_str()?.to_string(),
+                ..TextSpan::default()
+            };
+            if let Some(marks) = part.get(1).and_then(Value::as_array) {
+                for mark in marks {
+                    match mark.get(0).and_then(Value::as_str) {
+                        Some("b") => span.bold = true,
+                        Some("i") => span.italic = true,
+                        Some("_") => span.underline = true,
+                        Some("s") => span.strike = true,
+                        Some("c") => span.code = true,
+                        Some("a") => {
+                            span.href = mark.get(1).and_then(Value::as_str).map(str::to_owned)
+                        }
+                        _ => {}
+                    }
+                }
             }
-        }
-        "to_do" => {
-            let checked = is_checked(value);
-            let mark = if checked { "[x]" } else { "[ ]" };
-            Some(format!("{mark} {text}"))
-        }
-        "divider" => Some("────────".to_string()),
-        "bookmark" | "link_preview" | "embed" => {
-            let link = first_link(value);
-            if link.is_empty() && text.is_empty() {
-                Some(format!("[{kind}]"))
-            } else if text.is_empty() {
-                Some(link)
-            } else if link.is_empty() {
-                Some(text)
-            } else {
-                Some(format!("{text} ({link})"))
-            }
-        }
-        "table" => Some("[table]".to_string()),
-        "table_row" => {
-            let cells = table_row_text(value);
-            if cells.is_empty() {
-                None
-            } else {
-                Some(cells)
-            }
-        }
-        _ => None,
+            Some(span)
+        })
+        .collect()
+}
+
+fn extract_table(blocks: &Value, value: &Value) -> PostTable {
+    let columns = value["format"]["table_block_column_order"].as_array();
+    let rows = value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|id| {
+            let key = resolve_block_key(blocks, id);
+            let row = block_value(&blocks[&key]);
+            (row["type"] == "table_row").then(|| {
+                columns
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|column| text_spans(&row["properties"][column]))
+                    .collect()
+            })
+        })
+        .collect();
+    PostTable {
+        rows,
+        column_header: value["format"]["table_block_column_header"]
+            .as_bool()
+            .unwrap_or(false),
+        row_header: value["format"]["table_block_row_header"]
+            .as_bool()
+            .unwrap_or(false),
     }
 }
 
@@ -459,36 +648,6 @@ fn first_link(value: &Value) -> String {
     String::new()
 }
 
-fn table_row_text(value: &Value) -> String {
-    let Some(cells) = value["properties"].as_object() else {
-        return String::new();
-    };
-    let mut cols: Vec<(String, String)> = cells
-        .iter()
-        .map(|(key, val)| (key.clone(), block_raw_text(val)))
-        .collect();
-    cols.sort_by(|a, b| a.0.cmp(&b.0));
-    cols.into_iter()
-        .map(|(_, text)| text)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-fn merge_text_segments(segments: Vec<PostSegment>) -> Vec<PostSegment> {
-    let mut out = Vec::new();
-    for segment in segments {
-        match (out.last_mut(), segment) {
-            (Some(PostSegment::Text(existing)), PostSegment::Text(next)) => {
-                existing.push('\n');
-                existing.push_str(&next);
-            }
-            (_, other) => out.push(other),
-        }
-    }
-    out
-}
-
 fn child_content_ids(value: &Value) -> Vec<String> {
     value["content"]
         .as_array()
@@ -615,8 +774,10 @@ pub fn extract_catalog(json: &str, page_id: &str) -> Vec<TagSection> {
 mod tests {
     use super::{
         encode_uri_component, extract_catalog, extract_h2_titles, extract_segments, map_image_url,
-        PostImage, PostSegment,
+        missing_content_ids, segments_plain_text, PostImage, PostSegment, PostTable, PostText,
+        TextKind, TextSpan,
     };
+    use serde_json::json;
 
     const PAGE_ID: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa0";
 
@@ -749,7 +910,17 @@ mod tests {
         let segments = extract_segments(&serde_json::from_str(&json).unwrap(), PAGE_ID);
         assert_eq!(
             segments,
-            [PostSegment::Text("created: 2025.12.12\nhello".into())]
+            [
+                PostSegment::RichText(PostText {
+                    kind: TextKind::Quote,
+                    spans: vec![TextSpan {
+                        text: "created: 2025.12.12".into(),
+                        ..TextSpan::default()
+                    }],
+                    depth: 0,
+                }),
+                PostSegment::Text("hello".into()),
+            ]
         );
     }
 
@@ -832,7 +1003,32 @@ mod tests {
         let segments = extract_segments(&serde_json::from_str(&json).unwrap(), PAGE_ID);
         assert_eq!(
             segments,
-            [PostSegment::Text("1. one\n2. two\n[x] done".into())]
+            [
+                PostSegment::RichText(PostText {
+                    kind: TextKind::Numbered(1),
+                    spans: vec![TextSpan {
+                        text: "one".into(),
+                        ..TextSpan::default()
+                    }],
+                    depth: 0,
+                }),
+                PostSegment::RichText(PostText {
+                    kind: TextKind::Numbered(2),
+                    spans: vec![TextSpan {
+                        text: "two".into(),
+                        ..TextSpan::default()
+                    }],
+                    depth: 0,
+                }),
+                PostSegment::RichText(PostText {
+                    kind: TextKind::Todo(true),
+                    spans: vec![TextSpan {
+                        text: "done".into(),
+                        ..TextSpan::default()
+                    }],
+                    depth: 0,
+                }),
+            ]
         );
     }
 
@@ -986,5 +1182,198 @@ mod tests {
             encode_uri_component("attachment:x:y.png"),
             "attachment%3Ax%3Ay.png"
         );
+    }
+
+    #[test]
+    fn preserves_rich_runs_links_and_paragraph_boundaries() {
+        let root = json!({
+            "page": {"value": {"type": "page", "content": ["rich", "plain", "empty", "last"]}},
+            "rich": {"value": {"type": "text", "properties": {"title": [
+                ["  first ", [["b"], ["i"]]],
+                ["link", [["_"], ["s"], ["c"], ["a", "https://example.com/?a=1&b=2"]]],
+                ["\nlast  "]
+            ]}}},
+            "plain": {"value": {"type": "text", "properties": {"title": [[" a "], [" b\n"]]}}},
+            "empty": {"value": {"type": "text"}},
+            "last": {"value": {"type": "text", "properties": {"title": [["last"]]}}}
+        });
+        assert_eq!(
+            extract_segments(&root, "page"),
+            [
+                PostSegment::RichText(PostText {
+                    kind: TextKind::Paragraph,
+                    spans: vec![
+                        TextSpan {
+                            text: "  first ".into(),
+                            bold: true,
+                            italic: true,
+                            ..TextSpan::default()
+                        },
+                        TextSpan {
+                            text: "link".into(),
+                            underline: true,
+                            strike: true,
+                            code: true,
+                            href: Some("https://example.com/?a=1&b=2".into()),
+                            ..TextSpan::default()
+                        },
+                        TextSpan {
+                            text: "\nlast  ".into(),
+                            ..TextSpan::default()
+                        },
+                    ],
+                    depth: 0,
+                }),
+                PostSegment::Text(" a  b\n".into()),
+                PostSegment::Text(String::new()),
+                PostSegment::Text("last".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_headings_lists_and_nested_depth() {
+        let root = json!({
+            "page": {"value": {"type": "page", "content": ["h1", "h2", "h3", "bullet", "number", "again", "quote", "callout", "divider"]}},
+            "h1": {"value": {"type": "header", "properties": {"title": [["One"]]}}},
+            "h2": {"value": {"type": "sub_header", "properties": {"title": [["Two"]]}}},
+            "h3": {"value": {"type": "sub_sub_header", "properties": {"title": [["Three"]]}}},
+            "bullet": {"value": {"type": "bulleted_list", "properties": {"title": [["Parent"]]}, "content": ["child", "toggle"]}},
+            "child": {"value": {"type": "numbered_list", "properties": {"title": [["Child"]]}, "content": ["paragraph"]}},
+            "paragraph": {"value": {"type": "text", "properties": {"title": [["Indented"]]}}},
+            "toggle": {"value": {"type": "toggle", "properties": {"title": [["Open"]]}, "content": ["todo"]}},
+            "todo": {"value": {"type": "to_do", "properties": {"title": [["Pending"]], "checked": [["No"]]}}},
+            "number": {"value": {"type": "numbered_list", "properties": {"title": [["First"]]}}},
+            "again": {"value": {"type": "numbered_list", "properties": {"title": [["Second"]]}}},
+            "quote": {"value": {"type": "quote", "properties": {"title": [["Quoted"]]}}},
+            "callout": {"value": {"type": "callout", "properties": {"title": [["Notice"]]}}},
+            "divider": {"value": {"type": "divider"}}
+        });
+        let segments = extract_segments(&root, "page");
+        let kinds_and_depths: Vec<_> = segments
+            .iter()
+            .filter_map(|segment| match segment {
+                PostSegment::RichText(text) => Some((text.kind.clone(), text.depth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds_and_depths,
+            [
+                (TextKind::Heading(1), 0),
+                (TextKind::Heading(2), 0),
+                (TextKind::Heading(3), 0),
+                (TextKind::Bullet, 0),
+                (TextKind::Numbered(1), 1),
+                (TextKind::Paragraph, 2),
+                (TextKind::Toggle, 1),
+                (TextKind::Todo(false), 2),
+                (TextKind::Numbered(1), 0),
+                (TextKind::Numbered(2), 0),
+                (TextKind::Quote, 0),
+                (TextKind::Callout, 0),
+            ]
+        );
+        assert_eq!(segments.last(), Some(&PostSegment::Divider));
+    }
+
+    #[test]
+    fn extracts_ordered_rich_table_cells_and_discovers_missing_rows() {
+        let row_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let compact_row_id = row_id.replace('-', "");
+        let mut root = json!({
+            "page": {"value": {"value": {"type": "page", "content": ["table"]}}},
+            "table": {"value": {"value": {"type": "table", "content": [compact_row_id, "missing"],
+                "format": {
+                    "table_block_column_order": ["z", "a", "m"],
+                    "table_block_column_header": true,
+                    "table_block_row_header": true
+                }
+            }}}
+        });
+        root.as_object_mut().unwrap().insert(
+            row_id.into(),
+            json!({
+                "value": {"value": {"type": "table_row", "properties": {
+                    "z": [["Perspective", [["b"]]]],
+                    "m": [["MySQL", [["a", "https://mysql.com"]]]]
+                }}}
+            }),
+        );
+        assert_eq!(
+            missing_content_ids(root.as_object().unwrap(), "page"),
+            ["missing"]
+        );
+        root.as_object_mut().unwrap().insert("missing".into(), json!({
+            "value": {"type": "table_row", "properties": {"z": [["Engine"]], "a": [["Oracle"]], "m": [["InnoDB"]]}}
+        }));
+        assert!(missing_content_ids(root.as_object().unwrap(), "page").is_empty());
+        assert_eq!(
+            extract_segments(&root, "page"),
+            [PostSegment::Table(PostTable {
+                rows: vec![
+                    vec![
+                        vec![TextSpan {
+                            text: "Perspective".into(),
+                            bold: true,
+                            ..TextSpan::default()
+                        }],
+                        vec![],
+                        vec![TextSpan {
+                            text: "MySQL".into(),
+                            href: Some("https://mysql.com".into()),
+                            ..TextSpan::default()
+                        }],
+                    ],
+                    vec![
+                        vec![TextSpan {
+                            text: "Engine".into(),
+                            ..TextSpan::default()
+                        }],
+                        vec![TextSpan {
+                            text: "Oracle".into(),
+                            ..TextSpan::default()
+                        }],
+                        vec![TextSpan {
+                            text: "InnoDB".into(),
+                            ..TextSpan::default()
+                        }],
+                    ],
+                ],
+                column_header: true,
+                row_header: true,
+            })]
+        );
+    }
+
+    #[test]
+    fn converts_rich_about_content_to_plain_text_without_markdown() {
+        let root = json!({
+            "page": {"value": {"type": "page", "content": ["heading", "quote", "list", "table", "code", "image"]}},
+            "heading": {"value": {"type": "header", "properties": {"title": [["About", [["b"]]]]}}},
+            "quote": {"value": {"type": "quote", "properties": {"title": [["Hello", [["i"], ["a", "https://example.com"]]]]}}},
+            "list": {"value": {"type": "bulleted_list", "properties": {"title": [["Item"]]}, "content": ["todo"]}},
+            "todo": {"value": {"type": "to_do", "properties": {"title": [["Done"]], "checked": [["Yes"]]}}},
+            "table": {"value": {"type": "table", "content": ["row"], "format": {"table_block_column_order": ["z", "a", "m"]}}},
+            "row": {"value": {"type": "table_row", "properties": {"z": [["Left"]], "m": [["Right"]]}}},
+            "code": {"value": {"type": "code", "properties": {"title": [[" a\n  b "]]}}},
+            "image": {"value": {"type": "image", "properties": {"source": [["https://example.com/image.png"]], "caption": [["Portrait"]]}}}
+        });
+        assert_eq!(
+            segments_plain_text(&extract_segments(&root, "page")),
+            "About\nHello\n• Item\n  [x] Done\nLeft\t\tRight\n a\n  b \n[image] Portrait"
+        );
+    }
+
+    #[test]
+    fn catalog_titles_remain_plain_when_annotated() {
+        let root = json!({
+            "page": {"value": {"type": "page", "content": ["heading"]}},
+            "heading": {"value": {"type": "header", "content": ["child"], "properties": {"title": [["Database", [["b"]]]]}}},
+            "child": {"value": {"type": "page", "properties": {"title": [["Oracle", [["i"], ["a", "https://example.com"]]]]}}}
+        });
+        let sections = super::extract_catalog_from_blocks(&root, "page");
+        assert_eq!(sections[0].tag, "Database");
+        assert_eq!(sections[0].pages[0].title, "Oracle");
     }
 }
